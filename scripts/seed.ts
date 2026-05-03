@@ -1,5 +1,6 @@
-import Database from "better-sqlite3";
-import { drizzle } from "drizzle-orm/better-sqlite3";
+import "dotenv/config";
+import { createClient } from "@libsql/client";
+import { drizzle } from "drizzle-orm/libsql";
 import { eq } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import {
@@ -13,10 +14,14 @@ import {
   type MealType,
 } from "../lib/db/schema";
 
-const sqlite = new Database(process.env.DATABASE_PATH ?? "./data.db");
-sqlite.pragma("journal_mode = WAL");
-sqlite.pragma("foreign_keys = ON");
-const db = drizzle(sqlite);
+const url = process.env.DATABASE_URL ?? "file:./data.db";
+const authToken = process.env.DATABASE_AUTH_TOKEN;
+const client = createClient({ url, authToken });
+const db = drizzle(client);
+
+console.log(
+  `Seeding ${url.startsWith("file:") ? "local file" : "remote db"}: ${url}`,
+);
 
 type SeedIngredient = {
   key: string;
@@ -214,10 +219,10 @@ const SEED_RECIPES: SeedRecipe[] = [
 ];
 
 async function main() {
-  const existing = db.select().from(households).all();
+  const existing = await db.select().from(households).limit(1);
   let household = existing[0];
   if (!household) {
-    household = db
+    const inserted = await db
       .insert(households)
       .values({
         id: nanoid(),
@@ -225,78 +230,71 @@ async function main() {
         defaultServings: 3,
         cookShareToken: nanoid(24),
       })
-      .returning()
-      .get();
-    console.log(`Created household with cook token: ${household.cookShareToken}`);
+      .returning();
+    household = inserted[0]!;
+    console.log(`Created household. Cook token: ${household.cookShareToken}`);
   } else {
-    console.log(
-      `Reusing existing household. Cook token: ${household.cookShareToken}`,
-    );
+    console.log(`Reusing household. Cook token: ${household.cookShareToken}`);
   }
 
   const ingByKey = new Map<string, string>();
+  const existingIngs = await db
+    .select()
+    .from(ingredients)
+    .where(eq(ingredients.householdId, household.id));
+  const existingByName = new Map(existingIngs.map((i) => [i.name, i]));
+
   for (const seed of SEED_INGREDIENTS) {
-    const found = db
-      .select()
-      .from(ingredients)
-      .where(eq(ingredients.name, seed.name))
-      .all()
-      .find((r) => r.householdId === household!.id);
+    const found = existingByName.get(seed.name);
     if (found) {
       ingByKey.set(seed.key, found.id);
       continue;
     }
     const id = nanoid();
-    db.insert(ingredients)
-      .values({
-        id,
-        householdId: household.id,
-        name: seed.name,
-        defaultUnit: seed.defaultUnit,
-        category: seed.category,
-        isStaple: seed.isStaple ?? false,
-      })
-      .run();
+    await db.insert(ingredients).values({
+      id,
+      householdId: household.id,
+      name: seed.name,
+      defaultUnit: seed.defaultUnit,
+      category: seed.category,
+      isStaple: seed.isStaple ?? false,
+    });
     ingByKey.set(seed.key, id);
   }
   console.log(`Ingredients: ${SEED_INGREDIENTS.length}`);
 
+  const existingRecipes = await db
+    .select()
+    .from(recipes)
+    .where(eq(recipes.householdId, household.id));
+  const existingRecipeNames = new Set(existingRecipes.map((r) => r.name));
+
   for (const r of SEED_RECIPES) {
-    const dup = db
-      .select()
-      .from(recipes)
-      .where(eq(recipes.name, r.name))
-      .all()
-      .find((row) => row.householdId === household!.id);
-    if (dup) continue;
+    if (existingRecipeNames.has(r.name)) continue;
     const recipeId = nanoid();
-    db.insert(recipes)
-      .values({
-        id: recipeId,
-        householdId: household.id,
-        name: r.name,
-        mealTypes: r.mealTypes,
-        baseServings: r.baseServings,
-        tags: [],
-        complexity: r.complexity,
-        isActive: true,
-      })
-      .run();
+    await db.insert(recipes).values({
+      id: recipeId,
+      householdId: household.id,
+      name: r.name,
+      mealTypes: r.mealTypes,
+      baseServings: r.baseServings,
+      tags: [],
+      complexity: r.complexity,
+      isActive: true,
+    });
     for (const ri of r.ingredients) {
       const ingId = ingByKey.get(ri.key);
       if (!ingId) {
-        console.warn(`Skipping unknown ingredient key ${ri.key} in ${r.name}`);
+        console.warn(`Skipping unknown ingredient ${ri.key} in ${r.name}`);
         continue;
       }
-      db.insert(recipeIngredients)
-        .values({
-          id: nanoid(),
-          recipeId,
-          ingredientId: ingId,
-          quantity: ri.quantity,
-          unit: ri.unit,
-        })
-        .run();
+      await db.insert(recipeIngredients).values({
+        id: nanoid(),
+        recipeId,
+        ingredientId: ingId,
+        quantity: ri.quantity,
+        unit: ri.unit,
+      });
     }
   }
   console.log(`Recipes: ${SEED_RECIPES.length}`);
@@ -333,23 +331,24 @@ async function main() {
   for (const inv of initialInventory) {
     const ingId = ingByKey.get(inv.key);
     if (!ingId) continue;
-    const existing = db
+    const existing = await db
       .select()
       .from(inventoryItems)
       .where(eq(inventoryItems.ingredientId, ingId))
-      .all()[0];
-    if (existing) continue;
-    db.insert(inventoryItems)
-      .values({
-        ingredientId: ingId,
-        quantity: inv.quantity ?? null,
-        unit: inv.unit ?? null,
-        status: inv.status,
-      })
-      .run();
+      .limit(1);
+    if (existing[0]) continue;
+    await db.insert(inventoryItems).values({
+      ingredientId: ingId,
+      quantity: inv.quantity ?? null,
+      unit: inv.unit ?? null,
+      status: inv.status,
+    });
   }
   console.log(`Inventory rows seeded.`);
   console.log("Done.");
 }
 
-main();
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

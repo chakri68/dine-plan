@@ -1,11 +1,12 @@
 import "server-only";
-import Database from "better-sqlite3";
-import { drizzle } from "drizzle-orm/better-sqlite3";
+import { createClient } from "@libsql/client";
+import { drizzle } from "drizzle-orm/libsql";
 import * as schema from "./schema";
 
-const sqlite = new Database(process.env.DATABASE_PATH ?? "./data.db");
-sqlite.pragma("journal_mode = WAL");
-sqlite.pragma("foreign_keys = ON");
+const url = process.env.DATABASE_URL ?? "file:./data.db";
+const authToken = process.env.DATABASE_AUTH_TOKEN;
 
-export const db = drizzle(sqlite, { schema });
+const client = createClient({ url, authToken });
+
+export const db = drizzle(client, { schema });
 export { schema };
